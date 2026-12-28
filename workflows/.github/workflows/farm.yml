@@ -1,0 +1,202 @@
+name: farm
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+concurrency:
+  group: farm
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  bots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: state
+          key: farm-${{ github.run_number }}-${{ github.run_attempt }}
+          restore-keys: farm-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar Chromium
+        run: pip install -q -U pip playwright httpx && playwright install --with-deps chromium
+      - name: Escribir scripts
+        run: |
+          cat > gen_bots.py <<'PY'
+          import csv, random
+          random.seed(20261228)
+          N = 50000
+          nom  = ["Pere","Neus","Marc","Laia","Pau","Aitana","Joan","Mireia","Iker","Alba","Dani","Cloe","Hugo","Martina","Biel","Carla","Adri","Nerea","Lucas","Valen"]
+          cola = [".vlc","_vlc",".cv","_v",".es",".97",".fan",".x",".ok","_b"]
+          bios = ["de Valencia 🍊","me lo paso bien","aquí por pere","sí guapi","🔥🔥","fan de @_pere.vlc_","no soy bot oye","VLC 96","solo miro","mira mis vídeos 👀","🍊🍊🍊","cr7 > messi","estudio y lloro",""]
+          rows, i = [], 0
+          while len(rows) < N:
+              h = random.choice(nom).lower() + random.choice(cola) + f"{i:04d}"; i += 1
+              av = (f"https://i.pravatar.cc/300?img={random.randint(1,70)}" if random.random() < .7 else
+                    f"https://api.dicebear.com/9.x/notionists/png?seed={h}")
+              rows.append(dict(handle=h, name=random.choice(nom), bio=random.choice(bios), avatar=av))
+          random.shuffle(rows)
+          with open("bots.csv","w",newline="",encoding="utf-8") as f:
+              w = csv.DictWriter(f, fieldnames=rows[0].keys()); w.writeheader(); w.writerows(rows)
+          print("bots.csv listo:", len(rows), flush=True)
+          PY
+          cat > farm.py <<'PY'
+          import asyncio, csv, os, random, re, sys, time
+          import httpx
+          from playwright.async_api import async_playwright
+
+          TARGET  = os.getenv("TARGET", "_pere.vlc_")
+          WORKERS = int(os.getenv("WORKERS", "4"))
+          SIZE    = int(os.getenv("SIZE", "1500"))
+          STATE   = os.getenv("STATE", "a")
+          API     = os.getenv("MAIL_API", "https://api.mail.tm").rstrip("/")
+          DEADLINE = float(os.getenv("DEADLINE_MIN", "315")) * 60
+          T0 = time.time()
+          DONE = f"state/{STATE}/done.txt"
+          UA = ("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+          os.makedirs(f"state/{STATE}", exist_ok=True)
+
+          def done():
+              return set(open(DONE).read().split()) if os.path.exists(DONE) else set()
+
+          def mark(h):
+              with open(DONE, "a") as f:
+                  f.write(h + "\n")
+
+          def proxy():
+              ext = os.getenv("PROXY", "direct").strip()
+              return None if ext in ("", "direct") else {"server": ext}
+
+          def members(j):
+              if isinstance(j, list): return j
+              return j.get("hydra:member") or j.get("member") or j.get("data") or []
+
+          async def new_mail(c):
+              pw = "Bb" + os.urandom(5).hex() + "!"
+              hh = {"Accept": "application/json"}
+              doms = [d["domain"] if isinstance(d, dict) else d
+                      for d in members((await c.get(API + "/domains", headers=hh)).json())]
+              ad = "pv" + os.urandom(5).hex() + "@" + random.choice(doms)
+              r = await c.post(API + "/accounts", json={"address": ad, "password": pw}, headers=hh)
+              if r.status_code >= 400: raise RuntimeError("mail " + str(r.status_code))
+              tok = (await c.post(API + "/token", json={"address": ad, "password": pw}, headers=hh)).json()["access_token"]
+              return ad, pw, tok
+
+          async def code_mail(c, tok):
+              hh = {"Authorization": "Bearer " + tok, "Accept": "application/json"}
+              for _ in range(40):
+                  try:
+                      for m in members((await c.get(API + "/messages", headers=hh)).json()):
+                          d = (await c.get(API + "/messages/" + m["id"], headers=hh)).json()
+                          html = d.get("html") or ""
+                          if isinstance(html, list): html = " ".join(html)
+                          g = re.search(r"\b(\d{6})\b", (d.get("text") or "") + " " + html)
+                          if g: return g.group(1)
+                  except Exception:
+                      pass
+                  await asyncio.sleep(3)
+              return None
+
+          async def create(br, bot, c):
+              email, pw, tok = await new_mail(c)
+              ctx = await br.new_context(proxy=proxy(), locale="es-ES", is_mobile=True, has_touch=True,
+                  viewport={"width": 412, "height": 850}, user_agent=UA)
+              await ctx.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined})")
+              p = await ctx.new_page()
+              try:
+                  await p.goto("https://www.tiktok.com/signup?lang=es-ES", wait_until="domcontentloaded")
+                  await p.get_by_text(re.compile("teléfono o correo|phone or email", re.I)).click()
+                  await p.get_by_text(re.compile(r"^\s*(Correo|Email)", re.I)).first.click()
+                  await p.locator("input[type=email], input[name=email]").first.fill(email)
+                  await p.locator("input[type=password]").first.fill(pw)
+                  await p.get_by_role("button", name=re.compile("Siguiente|Next", re.I)).click()
+                  code = await code_mail(c, tok)
+                  if not code: raise RuntimeError("sin codigo")
+                  box = p.locator("input[name=code], input[autocomplete=one-time-code], input[inputmode=numeric]").first
+                  await box.wait_for(timeout=25000); await box.type(code, delay=45)
+                  await p.wait_for_timeout(2000)
+                  try:
+                      if await p.locator("select").count() >= 2:
+                          s = p.locator("select")
+                          await s.nth(0).select_option(str(random.randint(1992, 2003)))
+                          await s.nth(1).select_option(str(random.randint(1, 12)))
+                          await s.nth(2).select_option(str(random.randint(1, 28)))
+                          await p.get_by_role("button", name=re.compile("Siguiente|Next|Confirmar", re.I)).first.click()
+                  except Exception:
+                      pass
+                  await p.wait_for_timeout(2500)
+                  await p.goto(f"https://www.tiktok.com/@{TARGET}?lang=es-ES", wait_until="domcontentloaded")
+                  await p.wait_for_timeout(3000)
+                  try:
+                      await p.locator('[data-e2e="follow-button"]').first.click(timeout=8000)
+                  except Exception:
+                      await p.get_by_role("button", name=re.compile(r"^\s*(Seguir|Follow)", re.I)).first.click(timeout=5000)
+                  if random.random() < .6:
+                      try:
+                          await p.locator('[data-e2e="user-post-item"] a').first.click(timeout=5000)
+                          await p.wait_for_timeout(4000)
+                          await p.locator('[data-e2e="like-button"]').first.click(timeout=4000)
+                      except Exception:
+                          pass
+              finally:
+                  await ctx.close()
+
+          STOP = asyncio.Event()
+          stat = {"ok": 0, "fail": 0, "streak": 0}
+
+          async def worker(i, br, c, q, total):
+              while not STOP.is_set():
+                  if time.time() - T0 > DEADLINE:
+                      STOP.set(); return
+                  try: b = q.get_nowait()
+                  except asyncio.QueueEmpty: return
+                  try:
+                      await asyncio.wait_for(create(br, b, c), timeout=240)
+                      mark(b["handle"]); stat["ok"] += 1; stat["streak"] = 0
+                      print(f"[{i}] ok {b['handle']}  hechos={len(done())}/{total}", flush=True)
+                      await asyncio.sleep(random.uniform(1, 4))
+                  except Exception as e:
+                      stat["fail"] += 1; stat["streak"] += 1
+                      print(f"[{i}] fallo {b['handle']}: {str(e)[:110]}", flush=True)
+                      if stat["streak"] >= 30:
+                          print("30 fallos seguidos: IP limitada, corto esta tanda", flush=True)
+                          STOP.set(); return
+                      await asyncio.sleep(random.uniform(8, 16))
+
+          async def main():
+              bots = list(csv.DictReader(open("bots.csv", encoding="utf-8")))
+              dn = done()
+              todo = [b for b in bots if b["handle"] not in dn][:SIZE]
+              if not todo:
+                  open(f"state/{STATE}/COMPLETE", "w").write("ok\n")
+                  print(f"TODO LISTO: {len(bots)} bots en {DONE}", flush=True); return
+              print(f"hechos {len(dn)} · faltan {len(bots)-len(dn)} · esta tanda {len(todo)}", flush=True)
+              q = asyncio.Queue()
+              for b in todo: q.put_nowait(b)
+              async with async_playwright() as pw, httpx.AsyncClient(timeout=25) as c:
+                  br = await pw.chromium.launch(headless=True,
+                      args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"])
+                  await asyncio.gather(*[worker(i, br, c, q, len(bots)) for i in range(WORKERS)])
+                  await br.close()
+              print(f"TANDA FIN: hechos {len(done())}/{len(bots)} (ok={stat['ok']} fallos={stat['fail']})", flush=True)
+
+          asyncio.run(main())
+          PY
+      - name: Farm (esta tanda)
+        continue-on-error: true
+        env:
+          TARGET: _pere.vlc_
+          WORKERS: "4"
+          SIZE: "1500"
+          STATE: a
+          PROXY: direct
+          DEADLINE_MIN: "315"
+        run: |
+          python gen_bots.py
+          python farm.py
+          echo "total hechos: $(wc -l < state/a/done.txt 2>/dev/null || echo 0) / 50000"
