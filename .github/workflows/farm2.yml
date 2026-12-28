@@ -1,0 +1,261 @@
+name: farm
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Seguidores a enviar en esta ejecucion"
+        default: "100"
+concurrency:
+  group: farm-${{ github.run_id }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  bots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: state
+          key: farm-${{ github.run_number }}-${{ github.run_attempt }}
+          restore-keys: farm-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar Chromium
+        run: pip install -q -U pip playwright httpx && playwright install --with-deps chromium
+      - name: Escribir scripts
+        run: |
+          cat > gen_bots.py <<'PY'
+          import csv, os, random
+
+          R = random.SystemRandom()
+          N = int(os.getenv("SIZE", "100"))
+          STATE = os.getenv("STATE", "a")
+          DONE = f"state/{STATE}/done.txt"
+          used = set(open(DONE).read().split()) if os.path.exists(DONE) else set()
+
+          nom = ["Pere","Neus","Marc","Laia","Pau","Aitana","Joan","Mireia","Iker","Alba",
+                 "Dani","Cloe","Hugo","Martina","Biel","Carla","Adri","Nerea","Lucas","Valen",
+                 "Aina","Ona","Bru","Quim","Roc","Jan","Arnau","Santi","Vega","Noa",
+                 "Lola","Toni","Xavi","Rita","Mar","Pep","Anna","Eva","Leo","Max"]
+          words = ["sol","luna","flor","gato","nube","cafe","mar","tren","kiwi","pixel","vibe","modo",
+                   "zumo","fresa","lobo","osa","rio","kiko","mimi","yuyu","pepe","tato","titi","momo",
+                   "lulu","nana","fufu","yolo","toto","pili","chispa","calma","caos","norte"]
+          adjs = ["loco","chill","turbio","dulce","raro","malo","bueno","triste","feliz","random",
+                  "roto","suave","fatal","mini","super","ultra","neo","old","real","flipao"]
+          cola = [".vlc","_vlc",".cv","_v",".es",".97",".fan",".x",".ok","_b",".gg","_x",".07",
+                  "_es",".tv","_92","_.sv",".kk","_zz"]
+          sep  = ["", ".", "_", "._", "-"]
+          bios = ["de Valencia 🍊","me lo paso bien","aqui por pere","sí guapi","🔥🔥","fan de @_pere.vlc_",
+                  "no soy bot oye","VLC 96","solo miro","mira mis vídeos 👀","🍊🍊🍊","cr7 > messi",
+                  "estudio y lloro","","random del feed","holaaa","tdv","vibes","🔥🍊","siguiendo a pere",
+                  "desde la terreta","amo este perfil","ta guapo esto","xd","kk","uwu","no pregunten"]
+
+          def gib(n):
+              return "".join(R.choice("aeioubcdlmnprstvz") for _ in range(n))
+
+          def raw_handle():
+              k = R.choice(["nombre", "palabras", "gibber", "mixto", "gibber", "palabras", "mixto"])
+              if k == "nombre":
+                  h = R.choice(nom).lower() + R.choice(sep) + (str(R.randint(1, 9999)) if R.random() < .6 else gib(R.randint(2, 4)))
+              elif k == "palabras":
+                  h = R.choice(words + adjs) + R.choice(sep) + R.choice(words + adjs + [x.lower() for x in nom])
+                  if R.random() < .55:
+                      h += str(R.randint(0, 99))
+              elif k == "gibber":
+                  h = gib(R.randint(4, 8)) + R.choice(["", ".", "_"])
+                  h += str(R.randint(0, 999)) if R.random() < .7 else R.choice(words)
+              else:
+                  h = R.choice(nom).lower() + R.choice([".", "_", ""]) + R.choice(words + adjs) + str(R.randint(0, 9999))
+              if R.random() < .3:
+                  h += R.choice(cola)
+              h = h.replace("..", ".").replace("__", "_")
+              h = h.strip("._")[:24] or gib(6)
+              return h
+
+          def new_handle():
+              while True:
+                  h = raw_handle()
+                  if h not in used and len(h) >= 4:
+                      used.add(h)
+                      return h
+
+          def display(h):
+              r = R.random()
+              if r < .45: return R.choice(nom) + (str(R.randint(0, 99)) if R.random() < .4 else "")
+              if r < .70: return R.choice(words + adjs).capitalize() + R.choice(["", " ✨", " 🍊", " xd", "!!", " 💀"])
+              if r < .90: return gib(R.randint(3, 6)).capitalize() + str(R.randint(0, 999))
+              return R.choice(nom) + " " + R.choice(words + adjs)
+
+          rows = []
+          while len(rows) < N:
+              h = new_handle()
+              av = (f"https://i.pravatar.cc/300?img={R.randint(1, 70)}" if R.random() < .55 else
+                    f"https://api.dicebear.com/9.x/notionists/png?seed={h}{R.randint(0, 999)}")
+              rows.append(dict(handle=h, name=display(h), bio=R.choice(bios), avatar=av))
+          R.shuffle(rows)
+          os.makedirs(f"state/{STATE}", exist_ok=True)
+          with open("bots.csv", "w", newline="", encoding="utf-8") as f:
+              w = csv.DictWriter(f, fieldnames=["handle", "name", "bio", "avatar"]); w.writeheader(); w.writerows(rows)
+          print("bots.csv listo:", len(rows), "handles nuevos y random", flush=True)
+          PY
+          cat > farm.py <<'PY'
+          import asyncio, csv, os, random, re, sys, time
+          import httpx
+          from playwright.async_api import async_playwright
+
+          TARGET  = os.getenv("TARGET", "_pere.vlc_")
+          WORKERS = int(os.getenv("WORKERS", "12"))
+          SIZE    = int(os.getenv("SIZE", "100"))
+          STATE   = os.getenv("STATE", "a")
+          API     = os.getenv("MAIL_API", "https://api.mail.tm").rstrip("/")
+          DEADLINE = float(os.getenv("DEADLINE_MIN", "20")) * 60
+          T0 = time.time()
+          DONE = f"state/{STATE}/done.txt"
+          UA = ("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+          os.makedirs(f"state/{STATE}", exist_ok=True)
+
+          def done():
+              return set(open(DONE).read().split()) if os.path.exists(DONE) else set()
+
+          def mark(h):
+              with open(DONE, "a") as f:
+                  f.write(h + "\n")
+
+          def proxy():
+              ext = os.getenv("PROXY", "direct").strip()
+              return None if ext in ("", "direct") else {"server": ext}
+
+          def members(j):
+              if isinstance(j, list): return j
+              return j.get("hydra:member") or j.get("member") or j.get("data") or []
+
+          async def new_mail(c):
+              pw = "Bb" + os.urandom(5).hex() + "!"
+              hh = {"Accept": "application/json"}
+              doms = [d["domain"] if isinstance(d, dict) else d
+                      for d in members((await c.get(API + "/domains", headers=hh)).json())]
+              ad = "pv" + os.urandom(5).hex() + "@" + random.choice(doms)
+              r = await c.post(API + "/accounts", json={"address": ad, "password": pw}, headers=hh)
+              if r.status_code >= 400: raise RuntimeError("mail " + str(r.status_code))
+              tok = (await c.post(API + "/token", json={"address": ad, "password": pw}, headers=hh)).json()["access_token"]
+              return ad, pw, tok
+
+          async def code_mail(c, tok):
+              hh = {"Authorization": "Bearer " + tok, "Accept": "application/json"}
+              for _ in range(60):
+                  try:
+                      for m in members((await c.get(API + "/messages", headers=hh)).json()):
+                          d = (await c.get(API + "/messages/" + m["id"], headers=hh)).json()
+                          html = d.get("html") or ""
+                          if isinstance(html, list): html = " ".join(html)
+                          g = re.search(r"\b(\d{6})\b", (d.get("text") or "") + " " + html)
+                          if g: return g.group(1)
+                  except Exception:
+                      pass
+                  await asyncio.sleep(1.5)
+              return None
+
+          async def create(br, bot, c):
+              email, pw, tok = await new_mail(c)
+              ctx = await br.new_context(proxy=proxy(), locale="es-ES", is_mobile=True, has_touch=True,
+                  viewport={"width": 412, "height": 850}, user_agent=UA)
+              await ctx.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined})")
+              p = await ctx.new_page()
+              try:
+                  await p.goto("https://www.tiktok.com/signup?lang=es-ES", wait_until="domcontentloaded")
+                  await p.get_by_text(re.compile("teléfono o correo|phone or email", re.I)).click()
+                  await p.get_by_text(re.compile(r"^\s*(Correo|Email)", re.I)).first.click()
+                  await p.locator("input[type=email], input[name=email]").first.fill(email)
+                  await p.locator("input[type=password]").first.fill(pw)
+                  await p.get_by_role("button", name=re.compile("Siguiente|Next", re.I)).click()
+                  code = await code_mail(c, tok)
+                  if not code: raise RuntimeError("sin codigo")
+                  box = p.locator("input[name=code], input[autocomplete=one-time-code], input[inputmode=numeric]").first
+                  await box.wait_for(timeout=25000); await box.type(code, delay=45)
+                  await p.wait_for_timeout(1500)
+                  try:
+                      if await p.locator("select").count() >= 2:
+                          s = p.locator("select")
+                          await s.nth(0).select_option(str(random.randint(1992, 2003)))
+                          await s.nth(1).select_option(str(random.randint(1, 12)))
+                          await s.nth(2).select_option(str(random.randint(1, 28)))
+                          await p.get_by_role("button", name=re.compile("Siguiente|Next|Confirmar", re.I)).first.click()
+                  except Exception:
+                      pass
+                  await p.wait_for_timeout(2000)
+                  await p.goto(f"https://www.tiktok.com/@{TARGET}?lang=es-ES", wait_until="domcontentloaded")
+                  await p.wait_for_timeout(2500)
+                  try:
+                      await p.locator('[data-e2e="follow-button"]').first.click(timeout=8000)
+                  except Exception:
+                      await p.get_by_role("button", name=re.compile(r"^\s*(Seguir|Follow)", re.I)).first.click(timeout=5000)
+                  if random.random() < .6:
+                      try:
+                          await p.locator('[data-e2e="user-post-item"] a').first.click(timeout=5000)
+                          await p.wait_for_timeout(3500)
+                          await p.locator('[data-e2e="like-button"]').first.click(timeout=4000)
+                      except Exception:
+                          pass
+              finally:
+                  await ctx.close()
+
+          STOP = asyncio.Event()
+          stat = {"ok": 0, "fail": 0, "streak": 0}
+
+          async def worker(i, br, c, q, total):
+              while not STOP.is_set():
+                  if time.time() - T0 > DEADLINE:
+                      STOP.set(); return
+                  try: b = q.get_nowait()
+                  except asyncio.QueueEmpty: return
+                  try:
+                      await asyncio.wait_for(create(br, b, c), timeout=240)
+                      mark(b["handle"]); stat["ok"] += 1; stat["streak"] = 0
+                      print(f"[{i}] ok @{b['handle']} ({b['name']})  tanda={stat['ok']}/{total}", flush=True)
+                      await asyncio.sleep(random.uniform(0.05, 0.3))
+                  except Exception as e:
+                      stat["fail"] += 1; stat["streak"] += 1
+                      print(f"[{i}] fallo {b['handle']}: {str(e)[:110]}", flush=True)
+                      if stat["streak"] >= 60:
+                          print("60 fallos seguidos: IP limitada, corto esta tanda", flush=True)
+                          STOP.set(); return
+                      await asyncio.sleep(random.uniform(2, 5))
+
+          async def main():
+              bots = list(csv.DictReader(open("bots.csv", encoding="utf-8")))
+              dn = done()
+              todo = [b for b in bots if b["handle"] not in dn][:SIZE]
+              print(f"objetivo: https://www.tiktok.com/@{TARGET}  ·  esta tanda: {len(todo)} seguidores", flush=True)
+              q = asyncio.Queue()
+              for b in todo: q.put_nowait(b)
+              async with async_playwright() as pw, httpx.AsyncClient(timeout=25) as c:
+                  br = await pw.chromium.launch(headless=True,
+                      args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"])
+                  await asyncio.gather(*[worker(i, br, c, q, len(todo)) for i in range(WORKERS)])
+                  await br.close()
+              print(f"TANDA FIN: ok={stat['ok']} fallos={stat['fail']} (acumulado {len(done())})", flush=True)
+
+          asyncio.run(main())
+          PY
+      - name: Farm (100 seguidores -> @_pere.vlc_)
+        continue-on-error: true
+        env:
+          TARGET: _pere.vlc_
+          WORKERS: "12"
+          SIZE: "${{ github.event.inputs.count || '100' }}"
+          STATE: a
+          PROXY: direct
+          DEADLINE_MIN: "20"
+        run: |
+          python gen_bots.py
+          python farm.py
+          echo "total acumulado: $(wc -l < state/a/done.txt 2>/dev/null || echo 0)"
