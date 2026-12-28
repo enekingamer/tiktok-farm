@@ -33,8 +33,10 @@ jobs:
       - name: Diagnostico correo
         continue-on-error: true
         run: |
-          for u in https://api.mail.tm/domains https://api.mail.gw/domains; do
-            echo -n "$u -> "; curl -s -o /dev/null -w "%{http_code}\n" -H "Accept: application/json" -A "Mozilla/5.0" "$u"
+          for u in "https://api.mail.tm/domains" "https://api.maildrop.cc/graphql"; do
+            echo -n "$u -> "
+            curl -s --max-time 15 -o /tmp/o -w "%{http_code} " -H "Accept: application/json" -A "Mozilla/5.0" "$u" || true
+            head -c 200 /tmp/o; echo; echo
           done
       - name: Escribir scripts
         run: |
@@ -113,7 +115,7 @@ jobs:
           print("bots.csv listo:", len(rows), "handles nuevos y random", flush=True)
           PY
           cat > farm.py <<'PY'
-          import asyncio, csv, os, random, re, sys, time
+          import asyncio, base64, csv, os, random, re, sys, time
           import httpx
           from playwright.async_api import async_playwright
 
@@ -122,6 +124,7 @@ jobs:
           SIZE    = int(os.getenv("SIZE", "100"))
           STATE   = os.getenv("STATE", "a")
           API     = os.getenv("MAIL_API", "https://api.mail.tm").rstrip("/")
+          MAILDROP = "https://api.maildrop.cc/graphql"
           DEADLINE = float(os.getenv("DEADLINE_MIN", "20")) * 60
           T0 = time.time()
           DONE = f"state/{STATE}/done.txt"
@@ -149,71 +152,144 @@ jobs:
               if isinstance(j, dict): return j.get("hydra:member") or j.get("member") or j.get("data") or []
               return []
 
-          PROVIDERS = [API, "https://api.mail.gw"]
-          DOMS = {}
+          # ---------- dominios mail.tm (parser tolerante) ----------
+          DOMS = []
+          DOM_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$", re.I)
+
+          def find_domains(j):
+              act, other = [], []
+
+              def add(v, active=True):
+                  v = (v or "").strip().lower()
+                  if DOM_RE.match(v):
+                      (act if active else other).append(v)
+
+              def walk(x):
+                  if isinstance(x, dict):
+                      dom = x.get("domain") or x.get("name") or x.get("address")
+                      if isinstance(dom, str):
+                          add(dom, x.get("isActive", True) is not False)
+                      for v in x.values():
+                          walk(v)
+                  elif isinstance(x, list):
+                      for v in x:
+                          walk(v)
+
+              walk(j)
+              return list(dict.fromkeys(act + other))
 
           async def load_domains(c, force=False):
               global DOMS
               if DOMS and not force: return DOMS
               hh = {"Accept": "application/json", "User-Agent": UA}
-              for ronda in range(5):
-                  for base in PROVIDERS:
-                      try:
-                          r = await c.get(f"{base}/domains?page=1", headers=hh)
-                          if r.status_code != 200:
-                              print(f"dominios {base} -> HTTP {r.status_code} {r.text[:90]}", flush=True)
-                              continue
-                          ds = []
-                          for d in members(r.json()):
-                              dom = d.get("domain") if isinstance(d, dict) else d
-                              if dom and (not isinstance(d, dict) or d.get("isActive", True)):
-                                  ds.append(dom)
+              for ronda in range(4):
+                  try:
+                      r = await c.get(f"{API}/domains", headers=hh)
+                      if r.status_code == 200:
+                          ds = find_domains(r.json())
                           if ds:
-                              DOMS[base] = ds
-                              print(f"dominios {base}: {len(ds)} ({', '.join(ds[:3])}...)", flush=True)
-                      except Exception as e:
-                          print(f"dominios {base} err {str(e)[:90]}", flush=True)
-                  if DOMS: return DOMS
+                              DOMS = ds
+                              print(f"dominios mail.tm: {len(ds)} ({', '.join(ds[:4])}...)", flush=True)
+                              return DOMS
+                          print(f"dominios mail.tm: vacio -> cuerpo={r.text[:220]}", flush=True)
+                      else:
+                          print(f"dominios mail.tm -> HTTP {r.status_code} {r.text[:160]}", flush=True)
+                  except Exception as e:
+                      print(f"dominios mail.tm err {str(e)[:110]}", flush=True)
                   await asyncio.sleep(2 + ronda * 3)
-              raise RuntimeError("ningun proveedor de correo devolvio dominios")
+              print("mail.tm sin dominios: se usara maildrop para las cuentas", flush=True)
+              return DOMS
 
-          async def new_mail(c):
+          # ---------- bandejas ----------
+          MAIL_GATE = asyncio.Lock()   # respeta el limite de 8 QPS de mail.tm
+
+          async def open_mailtm(c):
               if not DOMS:
                   await load_domains(c)
+              if not DOMS:
+                  raise RuntimeError("mailtm sin dominios")
               pw = "Bb" + os.urandom(5).hex() + "!"
               hh = {"Accept": "application/json", "User-Agent": UA}
-              for intento in range(4):
-                  base = random.choice(list(DOMS.keys()))
-                  ad = "pv" + os.urandom(5).hex() + "@" + random.choice(DOMS[base])
-                  r = await c.post(base + "/accounts", json={"address": ad, "password": pw}, headers=hh)
+              for intento in range(3):
+                  ad = "pv" + os.urandom(5).hex() + "@" + random.choice(DOMS)
+                  async with MAIL_GATE:
+                      r = await c.post(API + "/accounts", json={"address": ad, "password": pw}, headers=hh)
+                      await asyncio.sleep(0.15)
                   if r.status_code in (429, 403, 502, 503):
-                      await asyncio.sleep(3 + intento * 4); continue
+                      await asyncio.sleep(2 + intento * 3); continue
                   if r.status_code >= 400:
-                      raise RuntimeError(f"mail {r.status_code} {r.text[:80]}")
-                  t = await c.post(base + "/token", json={"address": ad, "password": pw}, headers=hh)
+                      raise RuntimeError(f"mailtm accounts {r.status_code} {r.text[:70]}")
+                  async with MAIL_GATE:
+                      t = await c.post(API + "/token", json={"address": ad, "password": pw}, headers=hh)
+                      await asyncio.sleep(0.15)
                   tok = (t.json() or {}).get("access_token")
                   if not tok:
-                      raise RuntimeError(f"token {t.status_code} {t.text[:60]}")
-                  return base, ad, pw, tok
-              raise RuntimeError("mail 429/403 repetido")
+                      raise RuntimeError(f"mailtm token {t.status_code} {t.text[:60]}")
+                  return {"provider": "mailtm", "addr": ad, "pw": pw, "base": API, "tok": tok}
+              raise RuntimeError("mailtm 429/403 repetido")
 
-          async def code_mail(c, base, tok):
-              hh = {"Authorization": "Bearer " + tok, "Accept": "application/json", "User-Agent": UA}
+          async def open_maildrop(c):
+              pw = "Bb" + os.urandom(5).hex() + "!"
+              q = {"query": "mutation { introduceSession { id expiresAt addresses { address } } }"}
+              r = await c.post(MAILDROP, json=q, headers={"Accept": "application/json", "User-Agent": UA})
+              s = ((r.json() or {}).get("data") or {}).get("introduceSession") or {}
+              addr = (s.get("addresses") or [{}])[0].get("address")
+              if not addr or not s.get("id"):
+                  raise RuntimeError(f"maildrop {r.status_code} {r.text[:90]}")
+              return {"provider": "maildrop", "addr": addr, "pw": pw, "id": s["id"]}
+
+          async def new_mail(c):
+              errs = []
+              for fn in (open_mailtm, open_maildrop):
+                  try:
+                      mb = await fn(c)
+                      return mb
+                  except Exception as e:
+                      errs.append(f"{fn.__name__}: {str(e)[:90]}")
+              raise RuntimeError("sin correo: " + " | ".join(errs)[:150])
+
+          async def mail_text(c, mb):
+              if mb["provider"] == "maildrop":
+                  q = {"query": "query ($id: String!) { session(id: $id) { mails { headerfrom subject mime } } }",
+                       "variables": {"id": mb["id"]}}
+                  r = await c.post(MAILDROP, json=q, headers={"Accept": "application/json", "User-Agent": UA})
+                  mails = (((r.json() or {}).get("data") or {}).get("session") or {}).get("mails") or []
+                  out = []
+                  for m in mails:
+                      mime = m.get("mime") or ""
+                      if mime and not re.search(r"\s", mime[:60]):
+                          try: mime = base64.b64decode(mime + "===").decode("utf-8", "ignore")
+                          except Exception: pass
+                      out.append(f"{m.get('subject') or ''} {m.get('headerfrom') or ''} {mime}")
+                  return "\n".join(out)
+              hh = {"Authorization": "Bearer " + mb["tok"], "Accept": "application/json", "User-Agent": UA}
+              out = []
+              for m in members((await c.get(mb["base"] + "/messages?page=1", headers=hh)).json()):
+                  d = (await c.get(mb["base"] + "/messages/" + m["id"], headers=hh)).json()
+                  html = d.get("html") or ""
+                  if isinstance(html, list): html = " ".join(html)
+                  out.append(f"{d.get('subject') or ''} {d.get('text') or ''} {html}")
+              return "\n".join(out)
+
+          CODE_RE = re.compile(r"(?:code|c[oó]digo|verificaci[oó]n|verification|pin)[^\d]{0,100}(\d{6})", re.I)
+
+          async def code_mail(c, mb):
+              last = ""
               for _ in range(60):
                   try:
-                      for m in members((await c.get(base + "/messages?page=1", headers=hh)).json()):
-                          d = (await c.get(base + "/messages/" + m["id"], headers=hh)).json()
-                          html = d.get("html") or ""
-                          if isinstance(html, list): html = " ".join(html)
-                          g = re.search(r"\b(\d{6})\b", (d.get("text") or "") + " " + html)
-                          if g: return g.group(1)
+                      t = await mail_text(c, mb)
+                      if t != last:
+                          last = t
+                      g = CODE_RE.search(t) or re.search(r"\b(\d{6})\b", t)
+                      if g: return g.group(1)
                   except Exception:
                       pass
                   await asyncio.sleep(1.5)
               return None
 
           async def create(br, bot, c):
-              base, email, pw, tok = await new_mail(c)
+              mb = await new_mail(c)
+              email, pw = mb["addr"], mb["pw"]
               ctx = await br.new_context(proxy=proxy(), locale="es-ES", is_mobile=True, has_touch=True,
                   viewport={"width": 412, "height": 850}, user_agent=UA)
               await ctx.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined})")
@@ -225,8 +301,8 @@ jobs:
                   await p.locator("input[type=email], input[name=email]").first.fill(email)
                   await p.locator("input[type=password]").first.fill(pw)
                   await p.get_by_role("button", name=re.compile("Siguiente|Next", re.I)).click()
-                  code = await code_mail(c, base, tok)
-                  if not code: raise RuntimeError("sin codigo")
+                  code = await code_mail(c, mb)
+                  if not code: raise RuntimeError("sin codigo (" + mb["provider"] + ")")
                   box = p.locator("input[name=code], input[autocomplete=one-time-code], input[inputmode=numeric]").first
                   await box.wait_for(timeout=25000); await box.type(code, delay=45)
                   await p.wait_for_timeout(1500)
@@ -272,9 +348,9 @@ jobs:
                       await asyncio.sleep(random.uniform(0.05, 0.3))
                   except Exception as e:
                       stat["fail"] += 1; stat["streak"] += 1
-                      print(f"[{i}] fallo {b['handle']}: {str(e)[:110]}", flush=True)
+                      print(f"[{i}] fallo {b['handle']}: {str(e)[:130]}", flush=True)
                       if stat["streak"] >= 60:
-                          print("60 fallos seguidos: IP limitada, corto esta tanda", flush=True)
+                          print("60 fallos seguidos: corto esta tanda", flush=True)
                           STOP.set(); return
                       await asyncio.sleep(random.uniform(2, 5))
 
