@@ -30,6 +30,12 @@ jobs:
           python-version: "3.12"
       - name: Instalar Chromium
         run: pip install -q -U pip playwright httpx && playwright install --with-deps chromium
+      - name: Diagnostico correo
+        continue-on-error: true
+        run: |
+          for u in https://api.mail.tm/domains https://api.mail.gw/domains; do
+            echo -n "$u -> "; curl -s -o /dev/null -w "%{http_code}\n" -H "Accept: application/json" -A "Mozilla/5.0" "$u"
+          done
       - name: Escribir scripts
         run: |
           cat > gen_bots.py <<'PY'
@@ -134,27 +140,69 @@ jobs:
               ext = os.getenv("PROXY", "direct").strip()
               return None if ext in ("", "direct") else {"server": ext}
 
+          def proxy_url():
+              ext = os.getenv("PROXY", "direct").strip()
+              return None if ext in ("", "direct") else ext
+
           def members(j):
               if isinstance(j, list): return j
-              return j.get("hydra:member") or j.get("member") or j.get("data") or []
+              if isinstance(j, dict): return j.get("hydra:member") or j.get("member") or j.get("data") or []
+              return []
+
+          PROVIDERS = [API, "https://api.mail.gw"]
+          DOMS = {}
+
+          async def load_domains(c, force=False):
+              global DOMS
+              if DOMS and not force: return DOMS
+              hh = {"Accept": "application/json", "User-Agent": UA}
+              for ronda in range(5):
+                  for base in PROVIDERS:
+                      try:
+                          r = await c.get(f"{base}/domains?page=1", headers=hh)
+                          if r.status_code != 200:
+                              print(f"dominios {base} -> HTTP {r.status_code} {r.text[:90]}", flush=True)
+                              continue
+                          ds = []
+                          for d in members(r.json()):
+                              dom = d.get("domain") if isinstance(d, dict) else d
+                              if dom and (not isinstance(d, dict) or d.get("isActive", True)):
+                                  ds.append(dom)
+                          if ds:
+                              DOMS[base] = ds
+                              print(f"dominios {base}: {len(ds)} ({', '.join(ds[:3])}...)", flush=True)
+                      except Exception as e:
+                          print(f"dominios {base} err {str(e)[:90]}", flush=True)
+                  if DOMS: return DOMS
+                  await asyncio.sleep(2 + ronda * 3)
+              raise RuntimeError("ningun proveedor de correo devolvio dominios")
 
           async def new_mail(c):
+              if not DOMS:
+                  await load_domains(c)
               pw = "Bb" + os.urandom(5).hex() + "!"
-              hh = {"Accept": "application/json"}
-              doms = [d["domain"] if isinstance(d, dict) else d
-                      for d in members((await c.get(API + "/domains", headers=hh)).json())]
-              ad = "pv" + os.urandom(5).hex() + "@" + random.choice(doms)
-              r = await c.post(API + "/accounts", json={"address": ad, "password": pw}, headers=hh)
-              if r.status_code >= 400: raise RuntimeError("mail " + str(r.status_code))
-              tok = (await c.post(API + "/token", json={"address": ad, "password": pw}, headers=hh)).json()["access_token"]
-              return ad, pw, tok
+              hh = {"Accept": "application/json", "User-Agent": UA}
+              for intento in range(4):
+                  base = random.choice(list(DOMS.keys()))
+                  ad = "pv" + os.urandom(5).hex() + "@" + random.choice(DOMS[base])
+                  r = await c.post(base + "/accounts", json={"address": ad, "password": pw}, headers=hh)
+                  if r.status_code in (429, 403, 502, 503):
+                      await asyncio.sleep(3 + intento * 4); continue
+                  if r.status_code >= 400:
+                      raise RuntimeError(f"mail {r.status_code} {r.text[:80]}")
+                  t = await c.post(base + "/token", json={"address": ad, "password": pw}, headers=hh)
+                  tok = (t.json() or {}).get("access_token")
+                  if not tok:
+                      raise RuntimeError(f"token {t.status_code} {t.text[:60]}")
+                  return base, ad, pw, tok
+              raise RuntimeError("mail 429/403 repetido")
 
-          async def code_mail(c, tok):
-              hh = {"Authorization": "Bearer " + tok, "Accept": "application/json"}
+          async def code_mail(c, base, tok):
+              hh = {"Authorization": "Bearer " + tok, "Accept": "application/json", "User-Agent": UA}
               for _ in range(60):
                   try:
-                      for m in members((await c.get(API + "/messages", headers=hh)).json()):
-                          d = (await c.get(API + "/messages/" + m["id"], headers=hh)).json()
+                      for m in members((await c.get(base + "/messages?page=1", headers=hh)).json()):
+                          d = (await c.get(base + "/messages/" + m["id"], headers=hh)).json()
                           html = d.get("html") or ""
                           if isinstance(html, list): html = " ".join(html)
                           g = re.search(r"\b(\d{6})\b", (d.get("text") or "") + " " + html)
@@ -165,7 +213,7 @@ jobs:
               return None
 
           async def create(br, bot, c):
-              email, pw, tok = await new_mail(c)
+              base, email, pw, tok = await new_mail(c)
               ctx = await br.new_context(proxy=proxy(), locale="es-ES", is_mobile=True, has_touch=True,
                   viewport={"width": 412, "height": 850}, user_agent=UA)
               await ctx.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined})")
@@ -177,7 +225,7 @@ jobs:
                   await p.locator("input[type=email], input[name=email]").first.fill(email)
                   await p.locator("input[type=password]").first.fill(pw)
                   await p.get_by_role("button", name=re.compile("Siguiente|Next", re.I)).click()
-                  code = await code_mail(c, tok)
+                  code = await code_mail(c, base, tok)
                   if not code: raise RuntimeError("sin codigo")
                   box = p.locator("input[name=code], input[autocomplete=one-time-code], input[inputmode=numeric]").first
                   await box.wait_for(timeout=25000); await box.type(code, delay=45)
@@ -237,7 +285,8 @@ jobs:
               print(f"objetivo: https://www.tiktok.com/@{TARGET}  ·  esta tanda: {len(todo)} seguidores", flush=True)
               q = asyncio.Queue()
               for b in todo: q.put_nowait(b)
-              async with async_playwright() as pw, httpx.AsyncClient(timeout=25) as c:
+              async with async_playwright() as pw, httpx.AsyncClient(timeout=25, proxy=proxy_url()) as c:
+                  await load_domains(c)
                   br = await pw.chromium.launch(headless=True,
                       args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"])
                   await asyncio.gather(*[worker(i, br, c, q, len(todo)) for i in range(WORKERS)])
